@@ -43,7 +43,7 @@
 -record(waiter, {
 		reply_to :: term(),
 		user :: pid(),
-		timer :: undefined | timer:tref()
+		timer :: undefined | reference()
 	}
 ).
 -record(starter_cntl, {
@@ -235,7 +235,7 @@ handle_event({call, From}, {checkout, User, Timeout}, running, State=#state{stra
 			end,
 			{keep_state, State#state{users=Users2, waiting=Waiting1, cntls=Cntls1}};
 		empty ->
-			{ok, TRef}=timer:send_after(Timeout, {checkout_timeout, User, From}),
+			TRef=erlang:send_after(Timeout, self(), {checkout_timeout, User, From}),
 			Users1=add_user(User, Users0),
 			Users2=inc_user_waiting(User, Users1),
 			Waiting1=queue:in(#waiter{reply_to=From, user=User, timer=TRef}, Waiting0),
@@ -353,7 +353,7 @@ handle_event(info, {'DOWN', Ref, process, Pid, Reason}, running, State=#state{si
 			Cntls1=maps:remove(Pid, Cntls0),
 			{Users1, Waiting1, Cntls2}=case dequeue(Waiting0) of
 				{#waiter{reply_to=ReplyTo, user=User, timer=TRef}, Waiting2} ->
-					_=timer:cancel(TRef),
+					_=cancel_timer(TRef),
 					gen_statem:reply(ReplyTo, Reason),
 					Users2=dec_user_waiting(User, Users0),
 					Cntls3=maybe_restart_worker(WorkerSupSup, Max, Rooster, Waiting2, Cntls1),
@@ -370,7 +370,7 @@ handle_event(info, {'DOWN', Ref, process, Pid, Reason}, running, State=#state{si
 					queue:filter(
 						fun
 							(#waiter{reply_to=ReplyTo, user=QPid, timer=TRef}) when QPid=:=Pid ->
-								_=timer:cancel(TRef),
+								_=cancel_timer(TRef),
 								gen_statem:reply(ReplyTo, {error, noproc}),
 								false;
 							(_) ->
@@ -417,7 +417,7 @@ schedule_sweep_idle(infinity) ->
 	undefined;
 schedule_sweep_idle({_, SweepInterval}) ->
 	Ref=make_ref(),
-	{ok, _}=timer:send_after(SweepInterval, {sweep_idle, Ref}),
+	_=erlang:send_after(SweepInterval, self(), {sweep_idle, Ref}),
 	Ref.
 
 start_worker(WorkerSupSup, Rooster, Cntls) ->
@@ -445,7 +445,7 @@ return_worker(Worker, OnReturn, Cntls) ->
 				Self ! {returned_worker, self(), Worker};
 			() ->
 				{Fun, Timeout}=OnReturn,
-				_=timer:kill_after(Timeout),
+				_=kill_after(Timeout),
 				link(Worker),
 				Fun(Worker),
 				Self ! {returned_worker, self(), Worker}
@@ -563,10 +563,31 @@ idle_or_assign_worker(OldUser, Worker, Rooster, Workers0, Users0, Waiting0) ->
 			Workers1=queue:in(#worker{stamp=stamp(), worker=Worker}, Workers0),
 			{Workers1, Users1, Waiting0};
 		{#waiter{reply_to=ReplyTo, user=NewUser, timer=TRef}, Waiting1} ->
-			_=timer:cancel(TRef),
+			_=cancel_timer(TRef),
 			ets:update_element(Rooster, Worker, [{4, out}, {5, NewUser}]),
 			gen_statem:reply(ReplyTo, {ok, Worker}),
 			Users2=dec_user_waiting(NewUser, Users1),
 			Users3=add_user_worker(NewUser, Worker, Users2),
 			{Workers0, Users3, Waiting1}
 	end.
+
+cancel_timer(undefined) ->
+	ok;
+cancel_timer(TRef) when is_reference(TRef) ->
+	_=erlang:cancel_timer(TRef, [{async, true}, {info, false}]),
+	ok.
+
+kill_after(infinity) ->
+	undefined;
+kill_after(Timeout) when is_integer(Timeout), Timeout>=0 ->
+	Parent=self(),
+	spawn(
+		fun () ->
+			MRef=monitor(process, Parent),
+			receive
+				{'DOWN', MRef, process, Parent, _} -> ok
+			after Timeout ->
+				exit(Parent, kill)
+			end
+		end
+	).
